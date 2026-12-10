@@ -257,15 +257,22 @@ jobs:
             libmpv-dev libavahi-client-dev
 
       - name: Install NDI SDK
+        shell: bash
         run: |
-          curl -sL -o ndi.tar.gz "https://downloads.ndi.tv/SDK/NDI_SDK_Linux/Install_NDI_SDK_v6_Linux.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 -o ndi.tar.gz "https://downloads.ndi.tv/SDK/NDI_SDK_Linux/Install_NDI_SDK_v6_Linux.tar.gz"
           tar -xzf ndi.tar.gz
           ARCHIVE_LINE=$(grep -an '^__NDI_ARCHIVE_BEGIN__$' Install_NDI_SDK_v6_Linux.sh | cut -d: -f1)
           tail -n +$((ARCHIVE_LINE + 1)) Install_NDI_SDK_v6_Linux.sh | tar -xz
           sudo cp -r "NDI SDK for Linux/include/." /usr/local/include/
-          sudo cp "NDI SDK for Linux/lib/x86_64-linux-gnu/libndi.so.6.3.2" /usr/local/lib/
-          sudo ln -sf /usr/local/lib/libndi.so.6.3.2 /usr/local/lib/libndi.so.6
-          sudo ln -sf /usr/local/lib/libndi.so.6.3.2 /usr/local/lib/libndi.so
+          ndi_library=$(find "NDI SDK for Linux/lib/x86_64-linux-gnu" -maxdepth 1 -type f -name 'libndi.so.6.*' | sort -V | tail -n 1)
+          if [[ -z "$ndi_library" ]]; then
+            echo "No NDI 6 shared library found in the SDK archive" >&2
+            exit 1
+          fi
+          ndi_filename=$(basename "$ndi_library")
+          sudo install -m 755 "$ndi_library" "/usr/local/lib/$ndi_filename"
+          sudo ln -sfn "$ndi_filename" /usr/local/lib/libndi.so.6
+          sudo ln -sfn libndi.so.6 /usr/local/lib/libndi.so
           sudo ldconfig
 
       - name: Build
