@@ -64,7 +64,6 @@ public:
 	void onContainerParameterChangedInternal(Parameter* p) override;
 	void onControllableFeedbackUpdateInternal(ControllableContainer* cc, Controllable* c) override;
 
-	void checkAppRunning();
 	bool isAppRunning();
 	void updateTextureList(bool force = false);
 
@@ -110,4 +109,13 @@ public:
 	void loadJSONDataInternal(var data) override;
 
 	DECLARE_TYPE("Interactive App")
+
+private:
+	void updateAppRunningState(bool isRunning);
+	void updateTextureList(const StringArray& senders, const StringArray& apps, bool force);
+
+#if JUCE_WINDOWS
+	class DiscoveryPoller;
+	SharedResourcePointer<DiscoveryPoller> discoveryPoller;
+#endif
 };

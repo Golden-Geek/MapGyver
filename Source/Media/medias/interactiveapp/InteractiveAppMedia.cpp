@@ -15,6 +15,98 @@
 #include "InteractiveAppMedia.h"
 #endif
 
+namespace
+{
+	constexpr int discoveryIntervalMs = 500;
+}
+
+#if JUCE_WINDOWS
+class InteractiveAppMedia::DiscoveryPoller : private Thread
+{
+public:
+	struct Snapshot
+	{
+		std::optional<StringArray> processes;
+		StringArray senders;
+		StringArray senderApps;
+	};
+
+	DiscoveryPoller() : Thread("Interactive App Discovery")
+	{
+		startThread(Priority::low);
+	}
+
+	~DiscoveryPoller() override
+	{
+		stopThread(-1);
+	}
+
+	std::shared_ptr<const Snapshot> getSnapshot() const
+	{
+		const ScopedLock lock(snapshotLock);
+		return snapshot;
+	}
+
+private:
+	void run() override
+	{
+		// Keep discovery on this thread's Spout instance. Receivers run on the
+		// OpenGL thread, and the UI can still perform an explicit refresh.
+		const auto releaseSpout = [](SPOUTLIBRARY* spout) { spout->Release(); };
+		std::unique_ptr<SPOUTLIBRARY, decltype(releaseSpout)> detector(GetSpout(), releaseSpout);
+
+		while (!threadShouldExit())
+		{
+			auto next = std::make_shared<Snapshot>();
+			next->processes = getProcessNames();
+
+			if (detector != nullptr)
+			{
+				const int count = detector->GetSenderCount();
+				for (int i = 0; i < count; ++i)
+				{
+					char name[256]{};
+					if (detector->GetSender(i, name))
+					{
+						next->senders.add(String(name));
+						next->senderApps.add(String());
+					}
+				}
+			}
+
+			{
+				const ScopedLock lock(snapshotLock);
+				snapshot = std::move(next);
+			}
+
+			wait(discoveryIntervalMs);
+		}
+	}
+
+	static std::optional<StringArray> getProcessNames()
+	{
+		const HANDLE processes = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+		if (processes == INVALID_HANDLE_VALUE) return std::nullopt;
+
+		StringArray names;
+		PROCESSENTRY32 entry{};
+		entry.dwSize = sizeof(entry);
+		if (Process32First(processes, &entry))
+		{
+			do
+			{
+				names.add(entry.szExeFile);
+			} while (Process32Next(processes, &entry));
+		}
+		CloseHandle(processes);
+		return names;
+	}
+
+	CriticalSection snapshotLock;
+	std::shared_ptr<const Snapshot> snapshot;
+};
+#endif
+
 InteractiveAppMedia::InteractiveAppMedia(var params) :
 	BaseSharedTextureMedia(getTypeString(), params),
 	Thread("Interactive App"),
@@ -64,7 +156,7 @@ InteractiveAppMedia::InteractiveAppMedia(var params) :
 	oscSender.connect("0.0.0.0", 0);
 
 	isUpdatingTextures = false;
-	startTimerHz(2);
+	startTimer(discoveryIntervalMs);
 }
 
 InteractiveAppMedia::~InteractiveAppMedia()
@@ -155,33 +247,8 @@ void InteractiveAppMedia::onControllableFeedbackUpdateInternal(ControllableConta
 	}
 }
 
-void InteractiveAppMedia::checkAppRunning()
+void InteractiveAppMedia::updateAppRunningState(bool isRunning)
 {
-
-	StringArray processes;
-
-#if JUCE_WINDOWS
-	HANDLE hProcessSnap;
-	PROCESSENTRY32 pe32;
-	hProcessSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-
-	if (hProcessSnap == INVALID_HANDLE_VALUE) {
-		LOGERROR("OS List process : Invalid handle value");
-	}
-	else {
-		pe32.dwSize = sizeof(PROCESSENTRY32);
-		if (Process32First(hProcessSnap, &pe32)) {
-			processes.add(pe32.szExeFile);
-			while (Process32Next(hProcessSnap, &pe32)) processes.add(pe32.szExeFile);
-		}
-	}
-	// clean the snapshot object
-	CloseHandle(hProcessSnap);
-#elif JUCE_MAC
-#elif JUCE_LINUX
-#endif
-
-	bool isRunning = processes.contains(appParam->getFile().getFileName());
 	if (isRunning && !isAppRunning()) shouldSynchronize = true;
 
 	if (isRunning && (shouldMinimize || shouldSynchronize) && !isThreadRunning())
@@ -205,6 +272,19 @@ bool InteractiveAppMedia::isAppRunning()
 void InteractiveAppMedia::updateTextureList(bool force)
 {
 	if (isUpdatingTextures || isCurrentlyLoadingData || isClearing || Engine::mainEngine->isLoadingFile) return;
+	StringArray senders, apps;
+#if JUCE_MAC
+	SharedTextureManager::getInstance()->getAvailableSenderDetails(senders, apps);
+#else
+	if (textureSelectionMode->getValueDataAsEnum<TextureSelectionMode>() != EXACT_NAME)
+		SharedTextureManager::getInstance()->getAvailableSenderDetails(senders, apps);
+#endif
+	updateTextureList(senders, apps, force);
+}
+
+void InteractiveAppMedia::updateTextureList(const StringArray& senders, const StringArray& apps, bool force)
+{
+	if (isUpdatingTextures || isCurrentlyLoadingData || isClearing || Engine::mainEngine->isLoadingFile) return;
 	const ScopedValueSetter<bool> updatingTextures(isUpdatingTextures, true);
 	const TextureSelectionMode mode = textureSelectionMode->getValueDataAsEnum<TextureSelectionMode>();
 	availableTextures->setEnabled(mode == AUTOMATIC);
@@ -221,8 +301,6 @@ void InteractiveAppMedia::updateTextureList(bool force)
 	}
 	else
 	{
-		StringArray senders, apps;
-		manager->getAvailableSenderDetails(senders, apps);
 		const String appName = serverName->stringValue();
 		const String suffix = textureName->stringValue().trim();
 		for (int i = 0; i < senders.size(); ++i)
@@ -275,14 +353,11 @@ void InteractiveAppMedia::updateTextureList(bool force)
 	if (sharingName->stringValue() != selectedName) sharingName->setValue(selectedName);
 	else if (force) setupReceiver();
 
-	const ScopedLock lock(receiverLock);
 #if JUCE_MAC
 	// Syphon also identifies the publishing application. Exact names can resolve
 	// this detail without requiring an OSCQuery connection or filling the enum.
 	if (mode == EXACT_NAME && selectedName.isNotEmpty())
 	{
-		StringArray senders, apps;
-		manager->getAvailableSenderDetails(senders, apps);
 		for (int i = 0; i < senders.size(); ++i)
 		{
 			if (senders[i] != selectedName) continue;
@@ -291,9 +366,13 @@ void InteractiveAppMedia::updateTextureList(bool force)
 		}
 	}
 #endif
+
+	const ScopedLock lock(receiverLock);
+#if JUCE_MAC
 	const int selectedIndex = textureNames.indexOf(selectedName);
 	if (receiver != nullptr && selectedIndex >= 0)
 		receiver->setSharingName(selectedName, textureApps[selectedIndex]);
+#endif
 
 	Array<SharedTextureReceiver*> newReceivers;
 	if (mode == AUTOMATIC)
@@ -802,8 +881,17 @@ void InteractiveAppMedia::killProcess()
 void InteractiveAppMedia::timerCallback()
 {
 	if (isCurrentlyLoadingData || isClearing || Engine::mainEngine->isLoadingFile) return;
-	checkAppRunning();
+#if JUCE_WINDOWS
+	if (const auto snapshot = discoveryPoller->getSnapshot())
+	{
+		if (snapshot->processes.has_value())
+			updateAppRunningState(snapshot->processes->contains(appParam->getFile().getFileName()));
+		updateTextureList(snapshot->senders, snapshot->senderApps, false);
+	}
+#else
+	updateAppRunningState(false);
 	updateTextureList();
+#endif
 }
 
 #if JUCE_WINDOWS
